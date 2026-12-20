@@ -1,0 +1,7 @@
+tmp/
+tests/*.exe
+config/
+data/
+exports/
+backups/
+logs/
