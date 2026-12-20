@@ -22,6 +22,14 @@ namespace DailyPlan
             public string TimerId;
         }
 
+        sealed class RowTextCache
+        {
+            public int TargetSec = -1;
+            public string TargetText;
+            public long ElapsedSec = -1;
+            public string ElapsedText;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct RECT { public int L, T, R, B; }
 
@@ -30,14 +38,21 @@ namespace DailyPlan
         int layoutDpi = 96;
         bool initialDpiHandled;
         readonly List<RowHit> rowHits = new List<RowHit>();
+        readonly List<TimerDisplay> displayRows = new List<TimerDisplay>(4);
+        readonly List<RowTextCache> rowTexts = new List<RowTextCache>();
+        readonly List<GraphicsPath> pathPool = new List<GraphicsPath>();
+        int pathCursor;
+        int rowHitCount;
         readonly Timer uiTimer;
         Label lblFooterHint;
         SoftButton btnNotes, btnSettings;
         readonly Icon appIcon;
 
         Font fontTitle, fontName, fontTime, fontMeta, fontBadge, fontEmptyTitle, fontEmptyHint;
-        SolidBrush brText, brSecondary, brMuted, brAccent, brAccentPale, brCream, brCreamInk, brTrack, brScrollTrack, brScrollThumb, brWhite;
-        Pen penBorder, penAccentPale, penActive, penDone, penCircleIdle, penCircleDone;
+        SolidBrush brCard, brCardHover, brAccentSoft, brAccentSoftHover, brAccent, brAccentHover, brAccentPale;
+        SolidBrush brCream, brCreamSoft, brCreamHover, brCreamInk, brCreamProgress;
+        SolidBrush brTrack, brActiveTrack, brWhite;
+        Pen penBorder, penAccentPale, penActive, penDoneBorder, penCircleIdle, penCircleDone;
         RectangleF viewportRect;
         long lastSignature = long.MinValue;
         int lastDay = -1;
@@ -45,6 +60,11 @@ namespace DailyPlan
         int rowCount;
         int contentHeight;
         string hoverRowId;
+        readonly PointF[] triPoints = new PointF[3];
+        int pillActiveWidth = -1;
+        int pillDoneWidth = -1;
+        int cachedDateDay = -1;
+        string cachedDateText;
 
         public MainForm(AppContext owner)
         {
@@ -95,24 +115,32 @@ namespace DailyPlan
             fontEmptyTitle = Theme.Ui(Px(16f), FontStyle.Bold);
             fontEmptyHint = Theme.Ui(Px(12f), FontStyle.Regular);
 
-            brText = new SolidBrush(Theme.Text);
-            brSecondary = new SolidBrush(Theme.Secondary);
-            brMuted = new SolidBrush(Theme.Muted);
+            brCard = new SolidBrush(Theme.Card);
+            brCardHover = new SolidBrush(Theme.CardHover);
+            brAccentSoft = new SolidBrush(Theme.AccentSoft);
+            brAccentSoftHover = new SolidBrush(Theme.AccentSoftHover);
             brAccent = new SolidBrush(Theme.Accent);
+            brAccentHover = new SolidBrush(Theme.AccentHover);
             brAccentPale = new SolidBrush(Theme.AccentPale);
             brCream = new SolidBrush(Theme.Cream);
+            brCreamSoft = new SolidBrush(Theme.CreamSoft);
+            brCreamHover = new SolidBrush(Theme.CreamHover);
             brCreamInk = new SolidBrush(Theme.CreamInk);
+            brCreamProgress = new SolidBrush(Theme.CreamProgress);
             brTrack = new SolidBrush(Theme.Track);
-            brScrollTrack = new SolidBrush(Theme.Track);
-            brScrollThumb = new SolidBrush(Theme.AccentPale);
+            brActiveTrack = new SolidBrush(Color.FromArgb(209, 229, 238));
             brWhite = new SolidBrush(Color.White);
 
             penBorder = new Pen(Theme.Border, 1f);
             penAccentPale = new Pen(Theme.AccentPale, 1f);
             penActive = new Pen(Theme.Accent, 1.4f);
-            penDone = new Pen(Theme.CreamBorder, 1.2f);
+            penDoneBorder = new Pen(Theme.CreamBorder, 1f);
             penCircleIdle = new Pen(Theme.AccentBorder, 1.2f);
             penCircleDone = new Pen(Theme.CreamBorder, 1.2f);
+            pillActiveWidth = -1;
+            pillDoneWidth = -1;
+            cachedDateDay = -1;
+            cachedDateText = null;
         }
 
         void BuildFooter()
@@ -292,14 +320,54 @@ namespace DailyPlan
             }
         }
 
-        void FillRounded(Graphics g, Brush brush, RectangleF rect, float radius)
+        GraphicsPath NextPath(RectangleF rect, float radius)
         {
-            using (GraphicsPath path = Theme.RoundedRect(rect, radius)) g.FillPath(brush, path);
+            GraphicsPath path;
+            if (pathCursor < pathPool.Count) path = pathPool[pathCursor];
+            else
+            {
+                path = new GraphicsPath();
+                pathPool.Add(path);
+            }
+            pathCursor++;
+            Theme.SetRoundedRect(path, rect, radius);
+            return path;
         }
 
-        void DrawRounded(Graphics g, Pen pen, RectangleF rect, float radius)
+        void FillRounded(Graphics g, Brush brush, RectangleF rect, float radius)
         {
-            using (GraphicsPath path = Theme.RoundedRect(rect, radius)) g.DrawPath(pen, path);
+            g.FillPath(brush, NextPath(rect, radius));
+        }
+
+        void AddRowHit(RectangleF rect, string timerId)
+        {
+            RowHit hit;
+            if (rowHitCount < rowHits.Count) hit = rowHits[rowHitCount];
+            else
+            {
+                hit = new RowHit();
+                rowHits.Add(hit);
+            }
+            hit.Rect = rect;
+            hit.TimerId = timerId;
+            rowHitCount++;
+        }
+
+        RowTextCache GetRowTexts(int index)
+        {
+            while (rowTexts.Count <= index) rowTexts.Add(new RowTextCache());
+            return rowTexts[index];
+        }
+
+        string GetDateText()
+        {
+            int day = DateTime.Today.DayOfYear + DateTime.Today.Year * 1000;
+            if (day != cachedDateDay || cachedDateText == null)
+            {
+                cachedDateDay = day;
+                cachedDateText = TimeUtil.FormatChineseDate(DateTime.Today, false);
+            }
+            return cachedDateText;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -308,11 +376,13 @@ namespace DailyPlan
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            pathCursor = 0;
 
-            List<TimerDisplay> rows = app.Core.GetDisplay(DateTime.UtcNow);
+            app.Core.FillDisplay(DateTime.UtcNow, displayRows);
+            List<TimerDisplay> rows = displayRows;
             DrawHeader(g);
 
-            rowHits.Clear();
+            rowHitCount = 0;
             float rowHeight = Px(110);
             float pitch = Px(118);
             rowCount = rows.Count;
@@ -333,14 +403,15 @@ namespace DailyPlan
             // TextRenderer 走 GDI，不能可靠服从 GDI+ 的 SetClip；如果绘制半行，文字会越过裁剪区
             // 叠到页头或底栏上。整行步进后上下都不会出现半截卡片。
             float y = viewportRect.Top - scrollRow * pitch;
-            foreach (TimerDisplay row in rows)
+            for (int i = 0; i < rows.Count; i++)
             {
+                TimerDisplay row = rows[i];
                 RectangleF rect = new RectangleF(Px(16), y, ClientSize.Width - Px(32), rowHeight);
                 bool fullyInside = rect.Top >= viewportRect.Top - 0.5f && rect.Bottom <= viewportRect.Bottom + 0.5f;
                 if (fullyInside)
                 {
-                    DrawRow(g, row, rect);
-                    rowHits.Add(new RowHit { Rect = rect, TimerId = row.Id });
+                    DrawRow(g, row, rect, i);
+                    AddRowHit(rect, row.Id);
                 }
                 y += pitch;
             }
@@ -354,8 +425,8 @@ namespace DailyPlan
                 float thumbH = Math.Max(Px(36), trackH * viewportRect.Height / Math.Max(1, contentHeight));
                 float t = scrollRow / (float)maxRow;
                 float thumbY = trackTop + (trackH - thumbH) * t;
-                FillRounded(g, brScrollTrack, new RectangleF(trackX, trackTop, Px(4), trackH), Px(2));
-                FillRounded(g, brScrollThumb, new RectangleF(trackX, thumbY, Px(4), thumbH), Px(2));
+                FillRounded(g, brTrack, new RectangleF(trackX, trackTop, Px(4), trackH), Px(2));
+                FillRounded(g, brAccentPale, new RectangleF(trackX, thumbY, Px(4), thumbH), Px(2));
             }
         }
 
@@ -369,7 +440,7 @@ namespace DailyPlan
             }
 
             // 只保留图标和日期，不再显示“每日安排 / 今日计时 / 共 N 项”等页头文字。
-            string date = TimeUtil.FormatChineseDate(DateTime.Today, false);
+            string date = GetDateText();
             Rectangle dateRect = new Rectangle((int)Math.Round(Px(68)), (int)Math.Round(Px(10)), (int)Math.Round(Px(280)), (int)Math.Round(Px(30)));
             TextRenderer.DrawText(g, date, fontTitle, dateRect, Theme.Text,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
@@ -380,8 +451,7 @@ namespace DailyPlan
             float cx = ClientSize.Width / 2f;
             float cy = viewportRect.Top + viewportRect.Height * 0.36f;
             float d = Px(92);
-            using (var bg = new SolidBrush(Theme.AccentSoft))
-                g.FillEllipse(bg, cx - d / 2f, cy - d / 2f, d, d);
+            g.FillEllipse(brAccentSoft, cx - d / 2f, cy - d / 2f, d, d);
             if (appIcon != null)
             {
                 try
@@ -401,37 +471,44 @@ namespace DailyPlan
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
-        void DrawRow(Graphics g, TimerDisplay row, RectangleF rect)
+        int MeasurePillWidth(string text)
+        {
+            Size ts = TextRenderer.MeasureText(text, fontBadge, new Size(400, 200), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            return ts.Width;
+        }
+
+        void DrawRow(Graphics g, TimerDisplay row, RectangleF rect, int rowIndex)
         {
             bool active = row.Running;
             bool completed = row.Completed;
             bool hover = hoverRowId == row.Id;
 
-            Color fill, border;
+            SolidBrush fillBrush;
+            Pen borderPen;
             if (active)
             {
-                fill = hover ? Theme.AccentSoftHover : Theme.AccentSoft;
-                border = Theme.Accent;
+                fillBrush = hover ? brAccentSoftHover : brAccentSoft;
+                borderPen = penActive;
             }
             else if (completed)
             {
-                fill = hover ? Theme.CreamHover : Theme.CreamSoft;
-                border = Theme.CreamBorder;
+                fillBrush = hover ? brCreamHover : brCreamSoft;
+                borderPen = penDoneBorder;
             }
             else
             {
-                fill = hover ? Theme.CardHover : Theme.Card;
-                border = hover ? Theme.AccentPale : Theme.Border;
+                fillBrush = hover ? brCardHover : brCard;
+                borderPen = hover ? penAccentPale : penBorder;
             }
 
             float radius = Px(12);
-            using (var b = new SolidBrush(fill)) FillRounded(g, b, rect, radius);
-            using (var p = new Pen(border, active ? 1.4f : 1f)) DrawRounded(g, p, rect, radius);
+            GraphicsPath cardPath = NextPath(rect, radius);
+            g.FillPath(fillBrush, cardPath);
+            g.DrawPath(borderPen, cardPath);
 
             if (active)
             {
-                using (var b = new SolidBrush(Theme.Accent))
-                    FillRounded(g, b, new RectangleF(rect.X + Px(11), rect.Y + Px(22), Px(3), rect.Height - Px(44)), Px(1.5f));
+                FillRounded(g, brAccent, new RectangleF(rect.X + Px(11), rect.Y + Px(22), Px(3), rect.Height - Px(44)), Px(1.5f));
             }
 
             float left = rect.X + Px(24);
@@ -446,21 +523,42 @@ namespace DailyPlan
             float metaRight = right;
             if (pillText != null)
             {
-                Size ts = TextRenderer.MeasureText(pillText, fontBadge, new Size(400, 200), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-                float pillW = ts.Width + Px(18);
+                int textWidth;
+                if (pillDone)
+                {
+                    if (pillDoneWidth < 0) pillDoneWidth = MeasurePillWidth(pillText);
+                    textWidth = pillDoneWidth;
+                }
+                else
+                {
+                    if (pillActiveWidth < 0) pillActiveWidth = MeasurePillWidth(pillText);
+                    textWidth = pillActiveWidth;
+                }
+                float pillW = textWidth + Px(18);
                 // 胶囊底边与右侧圆形按钮之间保留 4px 空隙，不再相接。
                 float pillH = Px(20);
                 RectangleF pill = new RectangleF(right - pillW, rect.Y + Px(12), pillW, pillH);
-                using (var pb = new SolidBrush(pillDone ? Theme.Cream : Theme.Accent))
-                    FillRounded(g, pb, pill, pillH / 2f);
+                FillRounded(g, pillDone ? brCream : brAccent, pill, pillH / 2f);
                 TextRenderer.DrawText(g, pillText, fontBadge, Rectangle.Round(pill), pillDone ? Theme.CreamInk : Color.White,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 metaRight = pill.X - Px(8);
             }
 
+            RowTextCache texts = GetRowTexts(rowIndex);
+            if (texts.TargetText == null || texts.TargetSec != row.TargetSec)
+            {
+                texts.TargetSec = row.TargetSec;
+                texts.TargetText = "目标 " + TimeUtil.FormatDuration(row.TargetSec);
+            }
+            if (texts.ElapsedText == null || texts.ElapsedSec != row.ElapsedSec)
+            {
+                texts.ElapsedSec = row.ElapsedSec;
+                texts.ElapsedText = TimeUtil.FormatDuration(row.ElapsedSec);
+            }
+
             int metaW = (int)Math.Ceiling(Px(112));
             Rectangle metaRect = new Rectangle((int)Math.Round(metaRight - metaW), (int)Math.Round(rect.Y + Px(14)), metaW, (int)Math.Round(Px(20)));
-            TextRenderer.DrawText(g, "目标 " + TimeUtil.FormatDuration(row.TargetSec), fontMeta, metaRect, Theme.Secondary,
+            TextRenderer.DrawText(g, texts.TargetText, fontMeta, metaRect, Theme.Secondary,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             int nameW = Math.Max(10, (int)Math.Round(metaRight - Px(10) - left));
@@ -475,66 +573,61 @@ namespace DailyPlan
 
             Rectangle timeRect = new Rectangle((int)Math.Round(left), (int)Math.Round(rect.Y + Px(35)), (int)Math.Round(circle.X - left - Px(8)), (int)Math.Round(Px(50)));
             Color timeColor = active ? Theme.Accent : (completed ? Theme.CreamInk : Theme.Text);
-            TextRenderer.DrawText(g, TimeUtil.FormatDuration(row.ElapsedSec), fontTime, timeRect, timeColor,
+            TextRenderer.DrawText(g, texts.ElapsedText, fontTime, timeRect, timeColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             if (active)
             {
-                using (var b = new SolidBrush(hover ? Theme.AccentHover : Theme.Accent))
-                    g.FillEllipse(b, circle);
+                g.FillEllipse(hover ? brAccentHover : brAccent, circle);
                 float bw = Px(4.5f);
                 float bh = Px(15);
                 float gap = Px(5);
-                using (var b = new SolidBrush(Color.White))
-                {
-                    FillRounded(g, b, new RectangleF(cx - gap / 2f - bw, cy - bh / 2f, bw, bh), Px(1.5f));
-                    FillRounded(g, b, new RectangleF(cx + gap / 2f, cy - bh / 2f, bw, bh), Px(1.5f));
-                }
+                FillRounded(g, brWhite, new RectangleF(cx - gap / 2f - bw, cy - bh / 2f, bw, bh), Px(1.5f));
+                FillRounded(g, brWhite, new RectangleF(cx + gap / 2f, cy - bh / 2f, bw, bh), Px(1.5f));
             }
             else
             {
-                Color circleFill, triColor;
+                SolidBrush circleBrush, triBrush;
                 Pen circlePen;
                 if (completed)
                 {
-                    circleFill = hover ? Theme.CreamHover : Theme.CreamSoft;
-                    triColor = Theme.CreamInk;
+                    circleBrush = hover ? brCreamHover : brCreamSoft;
+                    triBrush = brCreamInk;
                     circlePen = penCircleDone;
                 }
                 else
                 {
-                    circleFill = hover ? Theme.AccentSoft : Theme.Card;
-                    triColor = Theme.Accent;
+                    circleBrush = hover ? brAccentSoft : brCard;
+                    triBrush = brAccent;
                     circlePen = hover ? penActive : penCircleIdle;
                 }
-                using (var b = new SolidBrush(circleFill)) g.FillEllipse(b, circle);
+                g.FillEllipse(circleBrush, circle);
                 g.DrawEllipse(circlePen, circle);
-                using (var b = new SolidBrush(triColor))
-                {
-                    PointF[] tri =
-                    {
-                        new PointF(cx - Px(4f), cy - Px(7.5f)),
-                        new PointF(cx - Px(4f), cy + Px(7.5f)),
-                        new PointF(cx + Px(8.5f), cy)
-                    };
-                    g.FillPolygon(b, tri);
-                }
+                triPoints[0] = new PointF(cx - Px(4f), cy - Px(7.5f));
+                triPoints[1] = new PointF(cx - Px(4f), cy + Px(7.5f));
+                triPoints[2] = new PointF(cx + Px(8.5f), cy);
+                g.FillPolygon(triBrush, triPoints);
             }
 
             float tx = left;
             float tw = rect.Right - Px(22) - tx;
             float ty = rect.Y + rect.Height - Px(15);
-            Color trackColor = active ? Color.FromArgb(209, 229, 238) : (completed ? Color.FromArgb(244, 232, 201) : Theme.Track);
-            using (var b = new SolidBrush(trackColor))
-                FillRounded(g, b, new RectangleF(tx, ty, tw, Px(4)), Px(2));
+            float barH = Px(4);
+            float barRadius = Px(2);
             double ratio = row.TargetSec > 0 ? row.ElapsedSec / (double)row.TargetSec : 0;
             if (ratio < 0) ratio = 0;
             if (ratio > 1.0) ratio = 1.0;
-            if (ratio > 0)
+            SolidBrush barBrush = completed ? brCreamProgress : (active ? brAccent : brAccentPale);
+            if (ratio >= 1.0)
             {
-                Color barColor = completed ? Theme.CreamProgress : (active ? Theme.Accent : Theme.AccentPale);
-                using (var b = new SolidBrush(barColor))
-                    FillRounded(g, b, new RectangleF(tx, ty, (float)(tw * ratio), Px(4)), Px(2));
+                // 进度已满时填充会完全覆盖轨道，直接画填充条，省去一次路径绘制。
+                FillRounded(g, barBrush, new RectangleF(tx, ty, tw, barH), barRadius);
+            }
+            else
+            {
+                SolidBrush trackBrush = active ? brActiveTrack : brTrack;
+                FillRounded(g, trackBrush, new RectangleF(tx, ty, tw, barH), barRadius);
+                if (ratio > 0) FillRounded(g, barBrush, new RectangleF(tx, ty, (float)(tw * ratio), barH), barRadius);
             }
         }
 
@@ -563,8 +656,9 @@ namespace DailyPlan
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left) return;
             PointF p = new PointF(e.X, e.Y);
-            foreach (RowHit hit in rowHits)
+            for (int i = 0; i < rowHitCount; i++)
             {
+                RowHit hit = rowHits[i];
                 if (hit.Rect.Contains(p)) { app.ToggleTimer(hit.TimerId); return; }
             }
         }
@@ -574,7 +668,11 @@ namespace DailyPlan
             base.OnMouseMove(e);
             PointF p = new PointF(e.X, e.Y);
             string rowId = null;
-            foreach (RowHit hit in rowHits) if (hit.Rect.Contains(p)) { rowId = hit.TimerId; break; }
+            for (int i = 0; i < rowHitCount; i++)
+            {
+                RowHit hit = rowHits[i];
+                if (hit.Rect.Contains(p)) { rowId = hit.TimerId; break; }
+            }
             if (rowId != hoverRowId)
             {
                 hoverRowId = rowId;
@@ -608,23 +706,38 @@ namespace DailyPlan
             DisposeOne(fontBadge); fontBadge = null;
             DisposeOne(fontEmptyTitle); fontEmptyTitle = null;
             DisposeOne(fontEmptyHint); fontEmptyHint = null;
-            DisposeOne(brText); brText = null;
-            DisposeOne(brSecondary); brSecondary = null;
-            DisposeOne(brMuted); brMuted = null;
+            DisposeOne(brCard); brCard = null;
+            DisposeOne(brCardHover); brCardHover = null;
+            DisposeOne(brAccentSoft); brAccentSoft = null;
+            DisposeOne(brAccentSoftHover); brAccentSoftHover = null;
             DisposeOne(brAccent); brAccent = null;
+            DisposeOne(brAccentHover); brAccentHover = null;
             DisposeOne(brAccentPale); brAccentPale = null;
             DisposeOne(brCream); brCream = null;
+            DisposeOne(brCreamSoft); brCreamSoft = null;
+            DisposeOne(brCreamHover); brCreamHover = null;
             DisposeOne(brCreamInk); brCreamInk = null;
+            DisposeOne(brCreamProgress); brCreamProgress = null;
             DisposeOne(brTrack); brTrack = null;
-            DisposeOne(brScrollTrack); brScrollTrack = null;
-            DisposeOne(brScrollThumb); brScrollThumb = null;
+            DisposeOne(brActiveTrack); brActiveTrack = null;
             DisposeOne(brWhite); brWhite = null;
             DisposeOne(penBorder); penBorder = null;
             DisposeOne(penAccentPale); penAccentPale = null;
             DisposeOne(penActive); penActive = null;
-            DisposeOne(penDone); penDone = null;
+            DisposeOne(penDoneBorder); penDoneBorder = null;
             DisposeOne(penCircleIdle); penCircleIdle = null;
             DisposeOne(penCircleDone); penCircleDone = null;
+            for (int i = 0; i < pathPool.Count; i++) DisposeOne(pathPool[i]);
+            pathPool.Clear();
+            pathCursor = 0;
+            rowHitCount = 0;
+            rowHits.Clear();
+            displayRows.Clear();
+            rowTexts.Clear();
+            pillActiveWidth = -1;
+            pillDoneWidth = -1;
+            cachedDateDay = -1;
+            cachedDateText = null;
         }
 
         static void DisposeOne(IDisposable d)

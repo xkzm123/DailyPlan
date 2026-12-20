@@ -50,6 +50,29 @@ namespace DailyPlan
             return list;
         }
 
+        /// <summary>当天记录文件的轻量版本戳：只有文件增删或内容写入变化时才需要重新解析预览。</summary>
+        public static long GetDayStamp(string dayKey)
+        {
+            string dir = DayDir(dayKey);
+            if (!Directory.Exists(dir)) return 0;
+            try
+            {
+                string[] files = Directory.GetFiles(dir, "*.txt");
+                Array.Sort(files, StringComparer.Ordinal);
+                long stamp = files.Length;
+                for (int i = 0; i < files.Length; i++)
+                {
+                    var fi = new FileInfo(files[i]);
+                    long len = fi.Exists ? fi.Length : 0;
+                    long ticks = fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0;
+                    stamp = stamp * 31 + len;
+                    stamp = stamp * 31 + ticks;
+                }
+                return stamp;
+            }
+            catch { return -1; }
+        }
+
         static NoteEntry ReadNote(string path, string dayKey)
         {
             try

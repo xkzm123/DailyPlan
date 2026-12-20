@@ -9,7 +9,8 @@ namespace DailyPlan
 {
     /// <summary>
     /// 运行状态：排版参考 WallpaperDeskClock 的 StatsForm —— 浅色底、单张白色卡片、标签在左/大号等宽数字在右，
-    /// 底部一个通栏主按钮。每秒刷新 PID、CPU、专用工作集、线程数、运行时长。
+    /// 底部一个通栏主按钮。窗体外边距与卡片到按钮的间距收紧到 10px，五行数据紧凑地铺在卡片内。
+    /// 每秒刷新 PID、CPU、专用工作集、线程数、运行时长。
     /// </summary>
     sealed class StatsForm : DpiForm
     {
@@ -34,12 +35,48 @@ namespace DailyPlan
         [DllImport("psapi.dll", SetLastError = true)]
         static extern bool GetProcessMemoryInfo(IntPtr hProcess, ref MEMORY_COUNTERS counters, int cb);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct FILETIME { public uint Low; public uint High; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct THREADENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ThreadID;
+            public uint th32OwnerProcessID;
+            public int tpBasePri;
+            public int tpDeltaPri;
+            public uint dwFlags;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME creation, out FILETIME exit, out FILETIME kernel, out FILETIME user);
+
+        [DllImport("kernel32.dll")]
+        static extern uint GetCurrentProcessId();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool Thread32First(IntPtr snapshot, ref THREADENTRY32 entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool Thread32Next(IntPtr snapshot, ref THREADENTRY32 entry);
+
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr handle);
+
         readonly Icon appIcon;
-        readonly Font uiFont, monoFont, smallFont;
+        readonly Font uiFont, monoFont;
         readonly Label lblPid, lblCpu, lblMem, lblThreads, lblUptime;
         readonly Timer timer;
-        readonly Process proc;
-        TimeSpan lastCpu;
+        readonly int pid;
+        readonly string pidText;
+        int lastThreads = -1;
+        string lastThreadsText;
+        long lastCpuTicks;
         DateTime lastSample;
 
         public StatsForm(AppContext owner)
@@ -53,42 +90,40 @@ namespace DailyPlan
             KeyPreview = true;
             BackColor = Theme.Bg;
             ForeColor = Theme.Text;
-            ClientSize = new Size(340, 356);
+            ClientSize = new Size(320, 302);
             DoubleBuffered = true;
             appIcon = Theme.LoadAppIcon(32);
             try { Icon = appIcon; } catch { }
 
             uiFont = Theme.Ui(13.5f, FontStyle.Regular);
             monoFont = Theme.Mono(17f, FontStyle.Bold);
-            smallFont = Theme.Ui(11.5f, FontStyle.Regular);
             Font = uiFont;
 
             Card card = new Card();
-            card.Location = new Point(16, 16);
-            card.Size = new Size(308, 240);
+            card.Location = new Point(10, 10);
+            card.Size = new Size(300, 234);
             Controls.Add(card);
 
-            int y = 18;
+            int y = 16;
             lblPid = AddRow(card, "进程 ID", ref y);
             lblCpu = AddRow(card, "CPU 占用", ref y);
             lblMem = AddRow(card, "内存占用", ref y);
             lblThreads = AddRow(card, "线程数", ref y);
             lblUptime = AddRow(card, "运行时长", ref y);
 
-            Label note = MakeLabel("内存口径：任务管理器“内存”列（专用工作集）", 20, 268, 302, 18, smallFont, Theme.Muted);
-            Controls.Add(note);
-
             SoftButton btnClose = new SoftButton();
             btnClose.Text = "关闭";
             btnClose.Primary = true;
             btnClose.Font = Theme.Ui(13f, FontStyle.Regular);
-            btnClose.Location = new Point(16, 302);
-            btnClose.Size = new Size(308, 38);
+            btnClose.Location = new Point(10, 254);
+            btnClose.Size = new Size(300, 38);
             btnClose.Click += delegate { Close(); };
             Controls.Add(btnClose);
 
-            proc = Process.GetCurrentProcess();
-            lastCpu = proc.TotalProcessorTime;
+            pid = (int)GetCurrentProcessId();
+            pidText = pid.ToString(CultureInfo.InvariantCulture);
+            lblPid.Text = pidText;
+            lastCpuTicks = ReadCpuTicks();
             lastSample = DateTime.Now;
             timer = new Timer();
             timer.Interval = 1000;
@@ -118,7 +153,7 @@ namespace DailyPlan
             var value = new Label();
             value.AutoSize = false;
             value.Location = new Point(122, y);
-            value.Size = new Size(150, 26);
+            value.Size = new Size(160, 26);
             value.TextAlign = ContentAlignment.MiddleRight;
             value.BackColor = Color.Transparent;
             value.ForeColor = Theme.Text;
@@ -145,19 +180,25 @@ namespace DailyPlan
         {
             try
             {
-                proc.Refresh();
                 DateTime now = DateTime.Now;
-                TimeSpan cpu = proc.TotalProcessorTime;
+                long cpuTicks = ReadCpuTicks();
                 double ms = Math.Max(1, (now - lastSample).TotalMilliseconds);
-                double pct = (cpu - lastCpu).TotalMilliseconds / ms / Environment.ProcessorCount * 100.0;
+                double pct = (cpuTicks - lastCpuTicks) / 10000.0 / ms / Environment.ProcessorCount * 100.0;
                 if (pct < 0) pct = 0;
-                lastCpu = cpu;
+                lastCpuTicks = cpuTicks;
                 lastSample = now;
 
-                lblPid.Text = proc.Id.ToString(CultureInfo.InvariantCulture);
+                if (lblPid.Text != pidText) lblPid.Text = pidText;
                 lblCpu.Text = pct.ToString("0.0", CultureInfo.InvariantCulture) + " %";
                 lblMem.Text = PrivateWorkingSetMb().ToString("0.0", CultureInfo.InvariantCulture) + " MB";
-                lblThreads.Text = proc.Threads.Count.ToString(CultureInfo.InvariantCulture);
+                int threads = CountThreads();
+                if (threads <= 0) throw new InvalidOperationException("thread count unavailable");
+                if (threads != lastThreads)
+                {
+                    lastThreads = threads;
+                    lastThreadsText = threads.ToString(CultureInfo.InvariantCulture);
+                }
+                if (lblThreads.Text != lastThreadsText) lblThreads.Text = lastThreadsText;
                 TimeSpan up = DateTime.Now - AppContext.StartedAt;
                 if (up < TimeSpan.Zero) up = TimeSpan.Zero;
                 up = TimeSpan.FromTicks(up.Ticks % TimeSpan.TicksPerDay);
@@ -168,6 +209,40 @@ namespace DailyPlan
             {
                 lblPid.Text = lblCpu.Text = lblMem.Text = lblThreads.Text = lblUptime.Text = "N/A";
             }
+        }
+
+        static long ToTicks(FILETIME ft)
+        {
+            return (long)(((ulong)ft.High << 32) | ft.Low);
+        }
+
+        long ReadCpuTicks()
+        {
+            FILETIME creation, exit, kernel, user;
+            if (!GetProcessTimes(Native.GetCurrentProcess(), out creation, out exit, out kernel, out user))
+                throw new InvalidOperationException("GetProcessTimes failed");
+            return ToTicks(kernel) + ToTicks(user);
+        }
+
+        int CountThreads()
+        {
+            IntPtr snapshot = CreateToolhelp32Snapshot(0x00000004, 0);
+            if (snapshot == IntPtr.Zero || snapshot == new IntPtr(-1)) return -1;
+            try
+            {
+                var entry = new THREADENTRY32();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(THREADENTRY32));
+                int count = 0;
+                if (Thread32First(snapshot, ref entry))
+                {
+                    do
+                    {
+                        if (entry.th32OwnerProcessID == (uint)pid) count++;
+                    } while (Thread32Next(snapshot, ref entry));
+                }
+                return count;
+            }
+            finally { CloseHandle(snapshot); }
         }
 
         double PrivateWorkingSetMb()
@@ -185,7 +260,11 @@ namespace DailyPlan
                 }
             }
             catch { }
-            try { return proc.PrivateMemorySize64 / 1048576.0; } catch { return 0; }
+            try
+            {
+                using (Process p = Process.GetCurrentProcess()) return p.PrivateMemorySize64 / 1048576.0;
+            }
+            catch { return 0; }
         }
 
         protected override void Dispose(bool disposing)
@@ -193,10 +272,8 @@ namespace DailyPlan
             if (disposing)
             {
                 try { if (timer != null) { timer.Stop(); timer.Dispose(); } } catch { }
-                try { if (proc != null) proc.Dispose(); } catch { }
                 if (uiFont != null) uiFont.Dispose();
                 if (monoFont != null) monoFont.Dispose();
-                if (smallFont != null) smallFont.Dispose();
                 if (appIcon != null) { try { appIcon.Dispose(); } catch { } }
             }
             base.Dispose(disposing);

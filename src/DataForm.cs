@@ -27,6 +27,9 @@ namespace DailyPlan
         DateTime selectedDate;
         long lastSignature = long.MinValue;
         int lastTodayStamp = -1;
+        long lastStateRevision = -1;
+        string lastActiveId;
+        long lastNotesStamp = long.MinValue;
 
         public DataForm(AppContext owner)
         {
@@ -191,14 +194,7 @@ namespace DailyPlan
 
             refreshTimer = new Timer();
             refreshTimer.Interval = 1000;
-            refreshTimer.Tick += delegate
-            {
-                if (!Visible || selectedDate.Date != DateTime.Today) return;
-                DateTime now = DateTime.UtcNow;
-                long sig = app.Core.GetDisplaySignature(now);
-                int stamp = DateTime.Today.DayOfYear + DateTime.Today.Year * 1000;
-                if (sig != lastSignature || stamp != lastTodayStamp) RefreshData();
-            };
+            refreshTimer.Tick += delegate { OnRefreshTick(); };
             refreshTimer.Start();
         }
 
@@ -277,6 +273,65 @@ namespace DailyPlan
             RefreshData();
         }
 
+        void OnRefreshTick()
+        {
+            if (!Visible || selectedDate.Date != DateTime.Today) return;
+            DateTime now = DateTime.UtcNow;
+            long sig = app.Core.GetDisplaySignature(now);
+            int stamp = DateTime.Today.DayOfYear + DateTime.Today.Year * 1000;
+            if (sig == lastSignature && stamp == lastTodayStamp) return;
+            string activeId = app.Core.ActiveTimerId;
+            if (stamp != lastTodayStamp || app.Core.StateRevision != lastStateRevision || activeId != lastActiveId)
+            {
+                RefreshData();
+                return;
+            }
+            UpdateLiveData(now, sig);
+        }
+
+        /// <summary>计时运行中的每秒刷新：只更新累计秒数、进行中片段和真正变化的学习记录预览，不重读日志/不重建列表。</summary>
+        void UpdateLiveData(DateTime now, long signature)
+        {
+            string dayKey = selectedDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            bool liveDay = string.Equals(dayKey, app.Core.TodayKey, StringComparison.Ordinal);
+            bool totalsChanged = false;
+            if (liveDay)
+            {
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    DayTimerRow r = rows[i];
+                    long elapsed = app.Core.GetElapsed(r.Id, now);
+                    if (r.ElapsedSec != elapsed)
+                    {
+                        r.ElapsedSec = elapsed;
+                        totalsChanged = true;
+                    }
+                }
+
+                for (int i = 0; i < segments.Count; i++)
+                {
+                    if (!segments[i].Running) continue;
+                    app.Core.FillLiveSegment(dayKey, now, segments[i]);
+                    break;
+                }
+            }
+
+            long notesStamp = NotesStore.GetDayStamp(dayKey);
+            if (notesStamp != lastNotesStamp) ReloadNotesPreview(dayKey, notesStamp);
+
+            lastSignature = signature;
+            if (totalsChanged) lstTotals.Invalidate();
+            lstSegments.Invalidate();
+        }
+
+        void ReloadNotesPreview(string dayKey, long notesStamp)
+        {
+            List<NoteEntry> notes = NotesStore.ListNotes(dayKey);
+            txtNotes.Text = BuildNotesText(notes);
+            txtNotes.ForeColor = notes.Count == 0 ? Theme.Muted : Theme.Text;
+            lastNotesStamp = notesStamp;
+        }
+
         void RefreshData()
         {
             DateTime now = DateTime.UtcNow;
@@ -299,9 +354,11 @@ namespace DailyPlan
             lstSegments.Visible = hasSegments;
             lblEmptySegments.Visible = !hasSegments;
 
+            long notesStamp = NotesStore.GetDayStamp(dayKey);
             List<NoteEntry> notes = NotesStore.ListNotes(dayKey);
             txtNotes.Text = BuildNotesText(notes);
             txtNotes.ForeColor = notes.Count == 0 ? Theme.Muted : Theme.Text;
+            lastNotesStamp = notesStamp;
 
             bool running = false;
             foreach (TimerSegment s in segments) if (s.Running) running = true;
@@ -311,6 +368,8 @@ namespace DailyPlan
 
             lastSignature = app.Core.GetDisplaySignature(now);
             lastTodayStamp = DateTime.Today.DayOfYear + DateTime.Today.Year * 1000;
+            lastStateRevision = app.Core.StateRevision;
+            lastActiveId = app.Core.ActiveTimerId;
             lstTotals.Invalidate();
             lstSegments.Invalidate();
         }

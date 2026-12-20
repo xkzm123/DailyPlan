@@ -78,10 +78,12 @@ namespace DailyPlan
         readonly List<TimerDef> activeSorted = new List<TimerDef>();
         readonly HashSet<string> notifiedKeys = new HashSet<string>(StringComparer.Ordinal);
         readonly Dictionary<string, long> todayTotals = new Dictionary<string, long>(StringComparer.Ordinal);
+        readonly Dictionary<string, string> textPool = new Dictionary<string, string>(StringComparer.Ordinal);
         ActiveSegment active;
         string todayKey = "";
         int dayStartHour;
         int nextSeq = 1;
+        long stateRevision;
 
         public TimerEngine(TimeZoneInfo timeZone, int dayStart)
         {
@@ -94,6 +96,17 @@ namespace DailyPlan
         public bool IsRunning { get { return active != null; } }
         public string ActiveTimerId { get { return active == null ? null : active.TimerId; } }
         public string TodayKey { get { return todayKey; } }
+        /// <summary>定义、运行段结构、清除/日切等非秒级变化时递增；数据查看据此决定是否全量刷新。</summary>
+        public long StateRevision { get { return stateRevision; } }
+
+        string Intern(string text)
+        {
+            if (text == null) return null;
+            string existing;
+            if (textPool.TryGetValue(text, out existing)) return existing;
+            textPool[text] = text;
+            return text;
+        }
 
         // ---------- 加载与恢复 ----------
 
@@ -104,12 +117,14 @@ namespace DailyPlan
             current.Clear();
             activeSorted.Clear();
             notifiedKeys.Clear();
+            textPool.Clear();
             active = null;
             nextSeq = 1;
 
             if (File.Exists(AppPaths.TimersFile))
             {
-                foreach (string line in File.ReadAllLines(AppPaths.TimersFile, Encoding.UTF8))
+                // 版本文件只追加、可能积累很多历史版本；逐行流式读取，避免整文件数组进入大对象堆。
+                foreach (string line in File.ReadLines(AppPaths.TimersFile, Encoding.UTF8))
                 {
                     if (line.Length == 0 || line[0] == '#') continue;
                     string[] p = line.Split('\t');
@@ -121,8 +136,8 @@ namespace DailyPlan
                     if (!int.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out target) || target <= 0) continue;
                     if (!int.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out sort)) sort = 0;
                     if (!int.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out arch)) arch = 0;
-                    string id = p[1].Trim();
-                    string name = p[2].Trim();
+                    string id = Intern(p[1].Trim());
+                    string name = Intern(p[2].Trim());
                     if (id.Length == 0 || name.Length == 0) continue;
                     AddVersionToMemory(new TimerDef
                     {
@@ -143,6 +158,7 @@ namespace DailyPlan
             todayKey = TimeUtil.DayKey(utcNow, tz, dayStartHour);
             todayTotals.Clear();
             foreach (var kv in ReadLogTotals(todayKey)) todayTotals[kv.Key] = kv.Value;
+            stateRevision++;
         }
 
         void SeedDefaults()
@@ -157,8 +173,8 @@ namespace DailyPlan
         {
             var def = new TimerDef
             {
-                Id = id,
-                Name = name,
+                Id = Intern(id),
+                Name = Intern(name),
                 TargetSec = targetSec,
                 Sort = sort,
                 Archived = archived,
@@ -174,6 +190,7 @@ namespace DailyPlan
             });
             AtomicFile.AppendLine(AppPaths.TimersFile, line);
             AddVersionToMemory(def);
+            stateRevision++;
         }
 
         void AddVersionToMemory(TimerDef def)
@@ -332,6 +349,7 @@ namespace DailyPlan
             todayTotals.Clear();
             foreach (var kv in ReadLogTotals(dayKey)) todayTotals[kv.Key] = kv.Value;
             notifiedKeys.Clear();
+            stateRevision++;
         }
 
         void StartSegment(string id, DateTime startUtc)
@@ -347,6 +365,7 @@ namespace DailyPlan
                 LastHeartbeatUtc = startUtc,
                 DayKey = key
             };
+            stateRevision++;
         }
 
         void FinalizeActiveAt(DateTime endUtc)
@@ -363,6 +382,7 @@ namespace DailyPlan
                 todayTotals[active.TimerId] = old + sec;
             }
             active = null;
+            stateRevision++;
         }
 
         public bool Toggle(string timerId, DateTime utcNow)
@@ -452,6 +472,7 @@ namespace DailyPlan
                 foreach (string k in notifiedKeys) if (k.StartsWith(prefix, StringComparison.Ordinal)) stale.Add(k);
                 foreach (string k in stale) notifiedKeys.Remove(k);
             }
+            stateRevision++;
             return true;
         }
 
@@ -465,6 +486,7 @@ namespace DailyPlan
             todayTotals.Clear();
             foreach (var kv in ReadLogTotals(todayKey)) todayTotals[kv.Key] = kv.Value;
             notifiedKeys.Clear();
+            stateRevision++;
         }
 
         public long GetElapsed(string timerId, DateTime utcNow)
@@ -483,22 +505,53 @@ namespace DailyPlan
 
         public List<TimerDisplay> GetDisplay(DateTime utcNow)
         {
-            utcNow = TimeUtil.AsUtc(utcNow);
             var list = new List<TimerDisplay>(activeSorted.Count);
-            foreach (TimerDef d in activeSorted)
-            {
-                long elapsed = GetElapsed(d.Id, utcNow);
-                list.Add(new TimerDisplay
-                {
-                    Id = d.Id,
-                    Name = d.Name,
-                    ElapsedSec = elapsed,
-                    TargetSec = d.TargetSec,
-                    Running = active != null && string.Equals(active.TimerId, d.Id, StringComparison.Ordinal),
-                    Completed = elapsed >= d.TargetSec
-                });
-            }
+            FillDisplay(utcNow, list);
             return list;
+        }
+
+        /// <summary>把当前显示数据写入调用方复用的列表，避免主窗每次重绘都分配列表和行对象。</summary>
+        public void FillDisplay(DateTime utcNow, List<TimerDisplay> list)
+        {
+            if (list == null) return;
+            utcNow = TimeUtil.AsUtc(utcNow);
+            int count = activeSorted.Count;
+            for (int i = 0; i < count; i++)
+            {
+                TimerDef d = activeSorted[i];
+                long elapsed = GetElapsed(d.Id, utcNow);
+                TimerDisplay item;
+                if (i < list.Count) item = list[i];
+                else
+                {
+                    item = new TimerDisplay();
+                    list.Add(item);
+                }
+                item.Id = d.Id;
+                item.Name = d.Name;
+                item.ElapsedSec = elapsed;
+                item.TargetSec = d.TargetSec;
+                item.Running = active != null && string.Equals(active.TimerId, d.Id, StringComparison.Ordinal);
+                item.Completed = elapsed >= d.TargetSec;
+            }
+            if (list.Count > count) list.RemoveRange(count, list.Count - count);
+        }
+
+        /// <summary>用当前活动段填充一个已有 TimerSegment，供数据查看做每秒增量更新。</summary>
+        public bool FillLiveSegment(string dayKey, DateTime utcNow, TimerSegment target)
+        {
+            if (target == null || active == null) return false;
+            if (!string.Equals(active.DayKey, dayKey, StringComparison.Ordinal)) return false;
+            utcNow = TimeUtil.AsUtc(utcNow);
+            DateTime effective = utcNow;
+            if ((utcNow - active.LastHeartbeatUtc).TotalSeconds > SleepGapSeconds) effective = active.LastHeartbeatUtc;
+            if (effective < active.StartUtc) effective = active.StartUtc;
+            target.TimerId = active.TimerId;
+            target.StartUtc = active.StartUtc;
+            target.EndUtc = effective;
+            target.DurationSec = SecondsBetween(active.StartUtc, effective);
+            target.Running = true;
+            return true;
         }
 
         /// <summary>每 250ms 比较一次，不分配对象；变化时才重绘。</summary>

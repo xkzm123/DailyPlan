@@ -190,6 +190,19 @@ namespace DailyPlan
                 Label lblPid = Field(stats, "lblPid") as Label;
                 Check(lblMem != null && lblMem.Text.EndsWith(" MB"), "运行状态窗显示专用内存");
                 Check(lblPid != null && lblPid.Text == System.Diagnostics.Process.GetCurrentProcess().Id.ToString(), "运行状态窗显示进程 ID");
+                Card statsCard = null;
+                SoftButton statsClose = null;
+                bool hasMemoryNote = false;
+                foreach (Control c in stats.Controls)
+                {
+                    if (c is Card) statsCard = (Card)c;
+                    if (c is SoftButton) statsClose = (SoftButton)c;
+                    Label l = c as Label;
+                    if (l != null && (l.Text ?? "").Contains("内存口径")) hasMemoryNote = true;
+                }
+                Check(!hasMemoryNote, "运行状态窗不再显示内存口径说明小字");
+                Check(statsCard != null && statsClose != null && statsClose.Top - statsCard.Bottom == statsCard.Left,
+                    "运行状态窗卡片向下延伸，与关闭按钮之间保持与外边距一致的留白");
                 stats.Close();
                 Application.DoEvents();
                 Check(Field(app, "statsForm") == null, "关闭运行状态窗后引用清空");

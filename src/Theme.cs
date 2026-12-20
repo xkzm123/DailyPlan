@@ -91,16 +91,23 @@ namespace DailyPlan
         public static GraphicsPath RoundedRect(RectangleF r, float radius)
         {
             var p = new GraphicsPath();
+            SetRoundedRect(p, r, radius);
+            return p;
+        }
+
+        /// <summary>把已有路径重置为圆角矩形，供热路径复用，避免每次重绘创建新的 GDI+ 路径对象。</summary>
+        public static void SetRoundedRect(GraphicsPath p, RectangleF r, float radius)
+        {
+            p.Reset();
             float d = radius * 2f;
             if (d > r.Width) d = r.Width;
             if (d > r.Height) d = r.Height;
-            if (d <= 0.2f) { p.AddRectangle(r); return p; }
+            if (d <= 0.2f) { p.AddRectangle(r); return; }
             p.AddArc(r.X, r.Y, d, d, 180, 90);
             p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
             p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
             p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
             p.CloseFigure();
-            return p;
         }
 
         /// <summary>窗体/托盘图标：优先使用 exe 旁边的 ICO，其次 exe 内嵌资源。</summary>
